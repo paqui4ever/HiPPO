@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Entrenamientos, logs de TensorBoard y checkpoints
+runs/
+checkpoints/
