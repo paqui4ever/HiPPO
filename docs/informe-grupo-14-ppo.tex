@@ -1,0 +1,206 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-nodecimaldot]{babel}
+\usepackage{lmodern,microtype,amsmath,amssymb,booktabs,graphicx,xcolor,fancyhdr}
+\usepackage[margin=2.2cm,headheight=15pt,footskip=22pt]{geometry}
+\usepackage[font=small,labelfont=bf,hypcap=false]{caption}
+\usepackage{titlesec}
+\definecolor{tinta}{HTML}{164864}
+\usepackage[colorlinks=true,linkcolor=tinta,citecolor=tinta,urlcolor=tinta,
+  pdftitle={PPO discreto y continuo - Grupo 14},
+  pdfauthor={Grupo 14 - Universidad de Buenos Aires}]{hyperref}
+\graphicspath{{docs/}{./}}
+\titleformat{\section}{\Large\bfseries\sffamily\color{tinta}}{\thesection.}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{tinta}}{}{0pt}{}
+\titlespacing*{\section}{0pt}{1.0em}{0.35em}
+\titlespacing*{\subsection}{0pt}{0.85em}{0.25em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\footrulewidth}{0.3pt}
+\fancyfoot[L]{\small\sffamily Grupo 14 \enspace\textbullet\enspace PPO discreto y continuo}
+\fancyfoot[R]{\small\sffamily\thepage}
+
+\begin{document}
+\begin{center}
+  {\small\sffamily\bfseries Universidad de Buenos Aires \enspace\textbullet\enspace Departamento de Ciencias de la Computación\par}
+  \vspace{0.6em}
+  {\huge\sffamily\bfseries\color{tinta} PPO discreto y continuo\par}
+  \vspace{0.25em}
+  {\large MountainCar, MiniGrid DoorKey y Reacher\par}
+  \vspace{0.3em}
+  {\small Introducción teórico-práctica al Aprendizaje por Refuerzo\par
+  Grupo 14 \enspace\textbullet\enspace Docente: Matías Bilkis \enspace\textbullet\enspace 2026\par}
+  \vspace{0.75em}
+  \begin{tabular}{@{}lr@{}}
+    \toprule
+    \textbf{Integrantes} & \textbf{Libreta universitaria} \\
+    \midrule
+    Rocco Gasparini & 102/24 \\
+    Silvano Picard & 637/24 \\
+    Ingrid Von Foerster & 150/23 \\
+    Agustín Calo & 390/23 \\
+    María Delfina Kiss & 72/23 \\
+    Paz Lavenia & 64/23 \\
+    \bottomrule
+  \end{tabular}
+\end{center}
+
+\section{Objetivo y alcance}
+Implementamos Proximal Policy Optimization (PPO) en PyTorch y entrenamos agentes desde cero en tres entornos. \texttt{MountainCar-v0} corresponde al punto 1 del grupo par. \texttt{MiniGrid-DoorKey-5x5-v0} incorpora la exploración con recompensa dispersa del punto 1.1. Para el punto 2 elegimos la opción B, \texttt{Reacher-v5}, que permite estudiar el paso de una política categórica a una gaussiana y medir la precisión del control. \cite{enunciado}
+
+\section{Implementación de PPO}
+Seguimos el esquema actor-crítico de la clase 10. El actor asigna probabilidades a las acciones en MountainCar y DoorKey. El crítico estima cuánto retorno descontado queda desde cada estado. Cada uno usa una red densa de dos capas ocultas de 64 unidades con \texttt{Tanh}. La arquitectura y la inicialización ortogonal son decisiones de implementación tomadas de las referencias del enunciado. \cite{clase,cleanrl,huang}
+
+\subsection{Rollout y ventaja generalizada}
+El ciclo de las diapositivas 25 a 28 de la clase 10 se repite en los tres entornos. Juntamos un lote con la política fija en 16 entornos, calculamos las ventajas hacia atrás y reutilizamos ese lote durante $K$ épocas. Cerrada la actualización, recolectamos otro lote con la política actualizada. Guardamos las observaciones, acciones, log-probabilidades, recompensas y valores estimados. \cite{clase}
+
+La ventaja estima cuánto mejor o peor salió una acción respecto de lo que esperaba el crítico. GAE combina errores de predicción de pasos sucesivos, con peso decreciente. Con $d_t=1$ si el episodio se reinicia tras el paso $t$, calculamos
+\begin{align*}
+  \delta_t &= \tilde r_{t+1} + \gamma(1-d_t)v_{\rm old}(s_{t+1}) - v_{\rm old}(s_t),\\
+  \hat A_t &= \delta_t + \gamma\lambda(1-d_t)\hat A_{t+1},\qquad
+  y_t = v_{\rm old}(s_t)+\hat A_t .
+\end{align*}
+En el último paso del lote se usa el valor del estado siguiente si el episodio continúa. Al llegar a la meta, el valor futuro es cero, como en clase. Si el episodio se corta solo por el límite de tiempo, se suma el valor descontado de la última observación a la recompensa usada en GAE, $\tilde r_{t+1}=r_{t+1}+\gamma v_{\rm old}(s_{t+1}^{\rm final})$. En los demás casos, $\tilde r_{t+1}=r_{t+1}$. En ambos tipos de reinicio se corta la traza. El retorno informado suma las recompensas originales. \cite{clase,autoreset}
+
+\newpage
+\subsection{Ratio, clipping y actualización del crítico}
+Cada época mezcla el mismo lote y lo divide en minibatches, como en el ejemplo de clase. El ratio compara cuánto favorece la política actual a la acción guardada respecto de la política que la tomó. Con $\pi_{\rm old}$ como la política del rollout, se calcula
+\begin{align*}
+  \rho_t(\theta) &= \exp\!\left(\log\pi_\theta(a_t\mid s_t)-\log\pi_{\rm old}(a_t\mid s_t)\right),\\
+  L^{\rm clip}(\theta) &=
+  \operatorname{media}_t\!\left[
+     \min\!\bigl(\rho_t A_t^{\rm norm},\,\operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon) A_t^{\rm norm}\bigr)
+  \right].
+\end{align*}
+Aquí $A_t^{\rm norm}$ es la ventaja normalizada en el minibatch. Por ejemplo, si la ventaja es positiva y $\epsilon=0{,}2$, subir la probabilidad un 30\,\% recibe el mismo beneficio en ese término que subirla un 20\,\%. El recorte actúa sobre el objetivo, y el ratio medido puede salir de la banda. El crítico ajusta su predicción al objetivo fijo $y_t$, que usa la ventaja sin normalizar. A la pérdida del actor $-L^{\rm clip}$ se suma la del crítico, basada en el error cuadrático. DoorKey usa el bono de entropía opcional de la clase 10. La normalización de ventajas y el recorte de valor en MountainCar siguen la receta de implementación de CleanRL. \cite{clase,cleanrl,huang}
+
+\section{Configuración y evaluación}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Parámetro} & \textbf{MountainCar} & \textbf{DoorKey} & \textbf{Reacher} \\
+\midrule
+Transiciones de entrenamiento por semilla & 999\,936 & 499\,712 & 999\,424 \\
+Entornos $\times$ pasos por rollout & $16\times16$ & $16\times128$ & $16\times128$ \\
+Tamaño de minibatch & 64 & 256 & 128 \\
+Épocas por rollout & 4 & 4 & 10 \\
+$\lambda$ de GAE & $0{,}98$ & $0{,}95$ & $0{,}95$ \\
+Coeficiente de entropía $c_H$ & 0 & $0{,}01$ & 0 \\
+Normalización de observaciones & Sí & No & Sí \\
+\bottomrule
+\end{tabular}
+\end{center}
+En los tres entornos usamos $\gamma=0{,}99$, $\epsilon=0{,}2$ y Adam, como en el esquema de clase. La tasa inicial es $3\times10^{-4}$ y baja linealmente. Limitar la norma del gradiente a $0{,}5$ ayuda a moderar las actualizaciones. Para MountainCar partimos de los hiperparámetros de RL Baselines3 Zoo que sugiere el enunciado. Las estadísticas de normalización de la entrada se guardan y quedan fijas en evaluación. \cite{clase,cleanrl,zoo}
+
+\subsection{Protocolo}
+Se entrenó en CPU con Python 3.12 y PyTorch 2.15.0. Se evaluaron los checkpoints al completar el presupuesto de pasos. Cada comparación usa las mismas semillas iniciales dentro del entorno. En MountainCar usamos 50 episodios (semillas 100 a 149). En DoorKey y Reacher usamos 100 (semillas 100 a 199). El retorno se calcula como suma de las recompensas por episodio, y el desvío estándar se calcula sobre esos retornos. Las curvas muestran episodios de entrenamiento y una media móvil de 50 episodios.
+
+\subsection{Reproducción}
+El ZIP incluye \texttt{ppo.py} para entrenar, \texttt{environments.py} para adaptar los entornos y \texttt{evaluate.py} para evaluar, renderizar y generar las curvas. Incluye también los checkpoints, los registros de las tres figuras y el fuente de este informe. Desde la raíz del ZIP extraído, instalar las dependencias con
+\begin{quote}
+\small\ttfamily uv sync --locked --python 3.12 --extra experimentos
+\end{quote}
+El \texttt{README.md} contiene los comandos por entorno y describe las corridas. Gymnasium 1.2.3 habilita \texttt{Reacher-v5}. El modo vectorizado \texttt{SAME\_STEP} conserva la última observación en \texttt{final\_obs}, y se registran retornos por episodio para los tres entornos. \cite{autoreset,reacher}
+
+\newpage
+\section{MountainCar (punto 1)}
+El actor recibe posición y velocidad y selecciona una de tres acciones discretas. El auto tiene que ganar impulso antes de subir a la meta. El entorno devuelve $-1$ por paso y limita cada episodio a 200 pasos. Un retorno mayor corresponde a menos pasos hasta la meta en los episodios exitosos.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llrr@{}}
+\toprule
+\textbf{Modelo} & \textbf{Política} & \textbf{Retorno medio $\pm$ DE} & \textbf{Llegadas} \\
+\midrule
+PPO, semilla 1 & Determinista & $-110{,}08\pm25{,}09$ & 50/50 \\
+PPO, semilla 2 & Determinista & $-107{,}08\pm22{,}98$ & 50/50 \\
+PPO, semilla 3 & Determinista & $-117{,}04\pm29{,}25$ & 50/50 \\
+PPO, semilla 1 & Estocástica & $-110{,}32\pm24{,}60$ & 50/50 \\
+SB3 preentrenado & Determinista & $-108{,}18\pm22{,}71$ & 50/50 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Estas corridas se entrenaron con Gymnasium 0.29.1. Evaluamos el modelo de SB3 con las mismas semillas iniciales y las estadísticas de su archivo \texttt{vec\_normalize.pkl} congeladas. Entre los modelos propios, la diferencia de retorno medio entre las semillas 2 y 3 fue de 9,96 puntos a pesar de que ambas alcanzaron la meta en todos los episodios de evaluación. \cite{sbmountain}
+
+\begin{center}
+  \includegraphics[width=\linewidth]{mountaincar_seed1.png}
+  \captionof{figure}{MountainCar, semilla 1. La media de entrenamiento pasó de $-200$ a $-113{,}96$ entre los primeros y últimos 50 episodios. La referencia naranja corresponde al valor publicado de SB3 ($-108{,}20\pm8{,}16$).}
+\end{center}
+
+\subsection{Verificación con el entorno actualizado}
+Con Gymnasium 1.2.3 repetimos el entrenamiento de la semilla 1 y obtuvimos $-110{,}12\pm26{,}60$, con 50/50 llegadas en el mismo protocolo. También volvimos a evaluar los pesos originales de la semilla 1 con la versión actual.
+
+\newpage
+\section{MiniGrid DoorKey (punto 1.1)}
+El agente recoge la llave, abre la puerta y llega a la casilla verde. Como en el Gridworld de clase, representamos el problema con una grilla. En DoorKey usamos el mapa completo de $5\times5$ para simplificar la observación. Cada casilla aporta indicadores de pared, llave, puerta, puerta abierta, meta y agente. Añadimos la orientación y si el agente lleva la llave. Se mantienen las siete acciones y la recompensa original, que es cero hasta alcanzar la meta. Al llegar, la recompensa es $1-0{,}9\,t/T_{\max}$, donde $t$ es la longitud del episodio y $T_{\max}=250$. \cite{gridworld,doorkey}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Política} & \textbf{Retorno medio $\pm$ DE} & \textbf{Resueltos} & \textbf{Pasos medios} \\
+\midrule
+PPO determinista & $0{,}965\pm0{,}006$ & 100/100 & 9,9 \\
+PPO estocástica & $0{,}964\pm0{,}007$ & 100/100 & 10,0 \\
+Aleatoria uniforme & $0{,}036\pm0{,}117$ & 9/100 & 242,6 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+La media de entrenamiento pasó de 0,098 a 0,964 entre los primeros y últimos 50 episodios. En la evaluación, el agente determinista resolvió los 100 tableros en unos diez pasos por episodio. El resultado describe una corrida con semilla 1 y una representación que muestra todo el tablero.
+
+\begin{center}
+  \includegraphics[width=\linewidth]{doorkey_seed1.png}
+  \captionof{figure}{DoorKey, semilla 1. La línea y la banda naranjas muestran el resultado publicado de SB3 ($0{,}97\pm0{,}01$), obtenido con su propio protocolo. \cite{sbdoor}}
+\end{center}
+
+\subsection{Exploración con recompensa dispersa}
+El mapa completo permite ubicar la llave y la puerta. Para recibir recompensa, la política tiene que encadenar las acciones de recoger la llave, abrir la puerta y avanzar a la meta. El bono de entropía favorece una distribución de probabilidades más repartida entre las acciones. La subida de la media móvil se concentra en los primeros 175\,000 pasos, y el retorno se mantiene cerca de 0,96 durante el resto de la corrida.
+
+\newpage
+\section{Reacher (punto 2, opción B)}
+El brazo de MuJoCo busca acercar su punta a un objetivo que cambia en cada episodio de 50 pasos. La recompensa penaliza la distancia y el esfuerzo de control. Extendemos el ejemplo gaussiano de la clase 7 a dos articulaciones. Para cada torque, el actor predice una media a partir del estado y aprende cuánto dispersar las muestras alrededor de ella. Guardamos los dos valores muestreados y sumamos sus log-densidades para calcular el mismo ratio de PPO. El simulador recibe cada torque dentro de $[-1,1]$. En evaluación determinista usamos las medias. \cite{reacher,clase7,clase,cleanrl}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Política} & \textbf{Retorno medio $\pm$ DE} & \textbf{Distancia final (cm)} & \textbf{A $\leq 5$ cm} \\
+\midrule
+PPO determinista & $-4{,}043\pm1{,}565$ & $2{,}48\pm1{,}63$ & 91/100 \\
+PPO estocástica & $-4{,}124\pm1{,}561$ & $2{,}52\pm1{,}65$ & 90/100 \\
+Aleatoria uniforme & $-42{,}801\pm3{,}558$ & $18{,}29\pm8{,}37$ & 5/100 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+La distancia se mide al final del episodio como media $\pm$ desvío estándar. Usamos 5 cm como criterio descriptivo de proximidad. La política aprendida redujo tanto la distancia final como el costo total reflejado en el retorno. Los resultados de DoorKey y Reacher corresponden a una semilla de entrenamiento por entorno.
+
+\begin{center}
+  \includegraphics[width=\linewidth]{reacher_seed1.png}
+  \captionof{figure}{Reacher, semilla 1. La media de entrenamiento pasó de $-59{,}76$ en los primeros 50 episodios a $-4{,}05$ en los últimos 50.}
+\end{center}
+
+\begingroup\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0pt}
+\bibitem{enunciado} UBA, 2026. \emph{PPO: algunas ideas como punto de partida}. Enunciado del TP.
+\bibitem{clase} Bilkis, M. \emph{De REINFORCE a PPO}. Clase 10, UBA, 2026.
+\bibitem{cleanrl} CleanRL. \href{https://docs.cleanrl.dev/rl-algorithms/ppo/}{Documentación de PPO discreto y continuo}.
+\bibitem{huang} Huang et al. (2022). \href{https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/}{The 37 Implementation Details of Proximal Policy Optimization}.
+\bibitem{autoreset} Farama Foundation. \href{https://farama.org/Vector-Autoreset-Mode}{Modos de autoreset vectorizado de Gymnasium}.
+\bibitem{zoo} RL Baselines3 Zoo. \href{https://github.com/DLR-RM/rl-baselines3-zoo/blob/master/hyperparams/ppo.yml}{Hiperparámetros de PPO}.
+\bibitem{sbmountain} Stable-Baselines3. \href{https://huggingface.co/sb3/ppo-MountainCar-v0/tree/8204e23}{Modelo PPO de MountainCar, revisión 8204e23}.
+\bibitem{doorkey} Farama Foundation. \href{https://minigrid.farama.org/environments/minigrid/DoorKeyEnv/}{Documentación de MiniGrid DoorKey}.
+\bibitem{sbdoor} Stable-Baselines3. \href{https://huggingface.co/sb3/ppo-MiniGrid-DoorKey-5x5-v0}{Modelo PPO de MiniGrid DoorKey 5$\times$5}.
+\bibitem{reacher} Farama Foundation. \href{https://gymnasium.farama.org/environments/mujoco/reacher/}{Documentación de Reacher-v5}.
+\bibitem{gridworld} Bilkis, M. \emph{Gridworld mínimo}. Cuaderno de la clase 4, UBA, 2026.
+\bibitem{clase7} Bilkis, M. Clase 7, sección sobre acciones continuas y política gaussiana, UBA, 2026.
+\end{thebibliography}
+\endgroup
+\end{document}

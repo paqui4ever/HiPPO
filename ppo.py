@@ -1,4 +1,4 @@
-"""Implementacion minima de PPO (CleanRL + 37 Implementation Details) para MountainCar-v0."""
+"""PPO discreto y continuo con rollouts vectorizados."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import os
 import random
 import time
+from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -14,8 +15,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.distributions.categorical import Categorical
+from torch.distributions import Categorical, Independent, Normal
 from torch.utils.tensorboard import SummaryWriter
+
+from environments import DOORKEY, REACHER, make_env
 
 
 @dataclass
@@ -48,22 +51,48 @@ class Args:
     def batch_size(self) -> int:
         return self.num_envs * self.num_steps
 
-    @property
-    def minibatch_size(self) -> int:
-        return self.batch_size // self.num_minibatches
+
+ENV_DEFAULTS = {
+    DOORKEY: {
+        "total_timesteps": 500_000,
+        "num_steps": 128,
+        "num_minibatches": 8,
+        "gae_lambda": 0.95,
+        "ent_coef": 0.01,
+        "normalize_obs": False,
+        "clip_vloss": False,
+    },
+    REACHER: {
+        "num_steps": 128,
+        "num_minibatches": 16,
+        "gae_lambda": 0.95,
+        "update_epochs": 10,
+        "clip_vloss": False,
+    },
+}
 
 
 def parse_args() -> Args:
-    defaults = Args()
-    parser = argparse.ArgumentParser(description="PPO minimo sobre MountainCar-v0")
-    for field_name, default_val in asdict(defaults).items():
+    defaults = asdict(Args())
+    parser = argparse.ArgumentParser(description="Entrenar PPO con acciones discretas o continuas")
+    for field_name, default_val in defaults.items():
         flag = f"--{field_name.replace('_', '-')}"
         if isinstance(default_val, bool):
-            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=default_val)
+            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS)
         else:
-            parser.add_argument(flag, type=type(default_val), default=default_val)
-    ns = parser.parse_args()
-    return Args(**vars(ns))
+            parser.add_argument(flag, type=type(default_val), default=argparse.SUPPRESS)
+    overrides = vars(parser.parse_args())
+    env_id = overrides.get("env_id", defaults["env_id"])
+    args = Args(**(defaults | ENV_DEFAULTS.get(env_id, {}) | overrides))
+    if min(args.num_envs, args.num_steps, args.num_minibatches, args.update_epochs) < 1:
+        parser.error(
+            "--num-envs, --num-steps, --num-minibatches y --update-epochs deben ser positivos"
+        )
+    if args.num_minibatches > args.batch_size:
+        parser.error("--num-minibatches no puede superar num_envs * num_steps")
+    if args.total_timesteps < args.batch_size:
+        parser.error("--total-timesteps debe alcanzar para al menos un rollout completo")
+    return args
 
 
 class RunningMeanStd:
@@ -98,14 +127,6 @@ class RunningMeanStd:
         return {"mean": self.mean, "var": self.var, "count": float(self.count)}
 
 
-def make_env(env_id: str):
-    def thunk():
-        env = gym.make(env_id)
-        return gym.wrappers.RecordEpisodeStatistics(env)
-
-    return thunk
-
-
 def layer_init(layer: nn.Linear, std: float = np.sqrt(2), bias_const: float = 0.0) -> nn.Linear:
     nn.init.orthogonal_(layer.weight, std)
     nn.init.constant_(layer.bias, bias_const)
@@ -135,14 +156,37 @@ class Agent(nn.Module):
     def get_value(self, x: torch.Tensor) -> torch.Tensor:
         return self.critic(x)
 
+    def distribution(self, x: torch.Tensor) -> Categorical | Independent:
+        return Categorical(logits=self.actor(x))
+
     def get_action_and_value(
         self, x: torch.Tensor, action: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        logits = self.actor(x)
-        probs = Categorical(logits=logits)
+        policy = self.distribution(x)
         if action is None:
-            action = probs.sample()
-        return action, probs.log_prob(action), probs.entropy(), self.critic(x)
+            action = policy.sample()
+        return action, policy.log_prob(action), policy.entropy(), self.critic(x)
+
+
+class ContinuousAgent(Agent):
+    """Gaussiana diagonal con media dependiente del estado y desvío entrenable."""
+
+    def __init__(self, obs_dim: int, act_dim: int) -> None:
+        super().__init__(obs_dim, act_dim)
+        self.log_std = nn.Parameter(torch.zeros(act_dim))
+
+    def distribution(self, x: torch.Tensor) -> Independent:
+        return Independent(Normal(self.actor(x), self.log_std.exp()), 1)
+
+
+def build_agent(obs_space: gym.spaces.Space, action_space: gym.spaces.Space) -> Agent:
+    if not isinstance(obs_space, gym.spaces.Box) or len(obs_space.shape) != 1:
+        raise ValueError("PPO requiere observaciones Box unidimensionales")
+    if isinstance(action_space, gym.spaces.Discrete):
+        return Agent(obs_space.shape[0], int(action_space.n))
+    if isinstance(action_space, gym.spaces.Box) and len(action_space.shape) == 1:
+        return ContinuousAgent(obs_space.shape[0], action_space.shape[0])
+    raise ValueError("PPO admite acciones Discrete o Box unidimensionales")
 
 
 def set_seed(seed: int, deterministic: bool) -> None:
@@ -154,6 +198,12 @@ def set_seed(seed: int, deterministic: bool) -> None:
 
 def main() -> None:
     args = parse_args()
+    set_seed(args.seed, args.torch_deterministic)
+    device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
+    if device.type == "cpu":
+        # La MLP y los minibatches son chicos. Paralelizarlos cuesta más que calcularlos.
+        torch.set_num_threads(1)
+
     run_name = args.run_name or f"{args.env_id}__ppo__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
     writer.add_text(
@@ -162,13 +212,16 @@ def main() -> None:
         + "\n".join(f"|{k}|{v}|" for k, v in vars(args).items()),
     )
 
-    set_seed(args.seed, args.torch_deterministic)
-    device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
-
     # 1. Entornos vectorizados y normalizacion de observaciones
-    envs = gym.vector.SyncVectorEnv([make_env(args.env_id) for _ in range(args.num_envs)])
-    assert isinstance(envs.single_action_space, gym.spaces.Discrete)
+    # SAME_STEP devuelve la observación del reset y conserva la final en infos.
+    envs = gym.vector.SyncVectorEnv(
+        [lambda: make_env(args.env_id) for _ in range(args.num_envs)],
+        autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
+    )
     obs_shape = envs.single_observation_space.shape
+    action_space = envs.single_action_space
+    action_shape = action_space.shape
+    action_dtype = torch.long if isinstance(action_space, gym.spaces.Discrete) else torch.float32
     obs_rms = RunningMeanStd(obs_shape) if args.normalize_obs else None
 
     def norm_obs(raw: np.ndarray, update: bool = False) -> np.ndarray:
@@ -178,12 +231,14 @@ def main() -> None:
             obs_rms.update(raw)
         return obs_rms.normalize(raw)
 
-    agent = Agent(int(np.prod(obs_shape)), int(envs.single_action_space.n)).to(device)
+    agent = build_agent(envs.single_observation_space, action_space).to(device)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
     # Buffers del rollout
     obs = torch.zeros((args.num_steps, args.num_envs) + obs_shape, device=device)
-    actions = torch.zeros((args.num_steps, args.num_envs), dtype=torch.long, device=device)
+    actions = torch.zeros(
+        (args.num_steps, args.num_envs) + action_shape, dtype=action_dtype, device=device
+    )
     logprobs = torch.zeros((args.num_steps, args.num_envs), device=device)
     rewards = torch.zeros((args.num_steps, args.num_envs), device=device)
     dones = torch.zeros((args.num_steps, args.num_envs), device=device)
@@ -195,7 +250,9 @@ def main() -> None:
     next_obs = torch.tensor(norm_obs(raw_obs, update=True), device=device)
     next_done = torch.zeros(args.num_envs, device=device)
     num_updates = args.total_timesteps // args.batch_size
-    recent_returns: list[float] = []
+    recent_returns: deque[float] = deque(maxlen=50)
+    episode_returns = np.zeros(args.num_envs)
+    episode_lengths = np.zeros(args.num_envs, dtype=int)
 
     for update in range(1, num_updates + 1):
         if args.anneal_lr:
@@ -219,31 +276,31 @@ def main() -> None:
             rewards[step] = torch.tensor(reward, dtype=torch.float32, device=device)
 
             # Bootstrap del valor cuando un episodio se trunca por TimeLimit (sin terminar)
-            if args.bootstrap_truncation and "final_observation" in infos:
-                for idx, (term, trunc) in enumerate(zip(terminations, truncations)):
-                    if trunc and not term and infos["final_observation"][idx] is not None:
-                        final_obs_np = norm_obs(infos["final_observation"][idx][None, :], update=False)
-                        with torch.no_grad():
-                            terminal_value = agent.get_value(
-                                torch.tensor(final_obs_np, device=device)
-                            ).item()
-                        rewards[step, idx] += args.gamma * terminal_value
+            truncated_only = np.flatnonzero(truncations & ~terminations)
+            if args.bootstrap_truncation and truncated_only.size:
+                final_obs_np = norm_obs(np.stack(infos["final_obs"][truncated_only]))
+                with torch.no_grad():
+                    final_obs = torch.tensor(final_obs_np, device=device)
+                    terminal_values = agent.get_value(final_obs).flatten()
+                rewards[step, truncated_only] += args.gamma * terminal_values
 
             next_obs = torch.tensor(norm_obs(raw_next_obs, update=True), device=device)
             next_done = torch.tensor(next_done_np, dtype=torch.float32, device=device)
 
-            if "final_info" in infos:
-                for info in infos["final_info"]:
-                    if info and "episode" in info:
-                        ep_return = float(np.asarray(info["episode"]["r"]).item())
-                        ep_length = int(np.asarray(info["episode"]["l"]).item())
-                        recent_returns.append(ep_return)
-                        writer.add_scalar("charts/episodic_return", ep_return, global_step)
-                        writer.add_scalar("charts/episodic_length", ep_length, global_step)
+            # La métrica usa recompensas crudas, antes de sumar el bootstrap.
+            episode_returns += reward
+            episode_lengths += 1
+            for idx in np.flatnonzero(next_done_np):
+                recent_returns.append(float(episode_returns[idx]))
+                writer.add_scalar("charts/episodic_return", episode_returns[idx], global_step)
+                writer.add_scalar("charts/episodic_length", episode_lengths[idx], global_step)
+                episode_returns[idx] = 0
+                episode_lengths[idx] = 0
 
-        # 3. Calculo de ventajas con GAE
+        # 3. GAE hacia atrás. La máscara corta la traza al terminar o truncar.
+        # En un truncamiento, la recompensa ya incluye gamma * V(observación final).
         with torch.no_grad():
-            next_value = agent.get_value(next_obs).reshape(1, -1)
+            next_value = agent.get_value(next_obs).flatten()
             advantages = torch.zeros_like(rewards, device=device)
             lastgaelam = 0.0
             for t in reversed(range(args.num_steps)):
@@ -257,12 +314,12 @@ def main() -> None:
                 advantages[t] = lastgaelam = (
                     delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
                 )
-            returns = advantages + values
+            returns = advantages + values  # Target fijo del crítico para todas las épocas.
 
         # Aplanar batch (num_steps * num_envs, ...)
         b_obs = obs.reshape((-1,) + obs_shape)
         b_logprobs = logprobs.reshape(-1)
-        b_actions = actions.reshape(-1)
+        b_actions = actions.reshape((-1,) + action_shape)
         b_advantages = advantages.reshape(-1)
         b_returns = returns.reshape(-1)
         b_values = values.reshape(-1)
@@ -272,9 +329,7 @@ def main() -> None:
         clipfracs = []
         for _ in range(args.update_epochs):
             np.random.shuffle(b_inds)
-            for start in range(0, args.batch_size, args.minibatch_size):
-                mb_inds = b_inds[start : start + args.minibatch_size]
-
+            for mb_inds in np.array_split(b_inds, args.num_minibatches):
                 _, newlogprob, entropy, newvalue = agent.get_action_and_value(
                     b_obs[mb_inds], b_actions[mb_inds]
                 )
@@ -287,7 +342,7 @@ def main() -> None:
                     clipfracs.append(((ratio - 1.0).abs() > args.clip_coef).float().mean().item())
 
                 mb_advantages = b_advantages[mb_inds]
-                if args.norm_adv:
+                if args.norm_adv and len(mb_inds) > 1:
                     mb_advantages = (mb_advantages - mb_advantages.mean()) / (
                         mb_advantages.std() + 1e-8
                     )
@@ -336,7 +391,7 @@ def main() -> None:
         writer.add_scalar("charts/SPS", sps, global_step)
 
         if update % max(1, num_updates // 20) == 0 or update == num_updates:
-            mean_ret = np.mean(recent_returns[-50:]) if recent_returns else float("nan")
+            mean_ret = np.mean(recent_returns) if recent_returns else float("nan")
             print(
                 f"update={update}/{num_updates} step={global_step} "
                 f"mean_return(50)={mean_ret:.2f} sps={sps}"

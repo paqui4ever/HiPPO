@@ -1,13 +1,19 @@
 [project]
 name = "tp-ppo"
 version = "0.1.0"
-description = "Implementacion minima de PPO sobre MountainCar-v0 (Grupo 14)"
+description = "PPO discreto y continuo para el trabajo práctico del Grupo 14"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
-    "gymnasium[classic-control]==0.29.1",
+    "gymnasium[classic-control]==1.2.3",
     "matplotlib>=3.8",
     "numpy>=1.24,<2.0",
     "tensorboard>=2.15",
     "torch>=2.1",
+]
+
+[project.optional-dependencies]
+experimentos = [
+    "gymnasium[mujoco]==1.2.3",
+    "minigrid==3.0.0",
 ]
